@@ -1,4 +1,4 @@
-// Shift v1 — pitch-step sequencer VST3 effect by j5002.
+// Shift v2 — pitch-step sequencer VST3 effect by j5002.
 //
 // No knob. Pitch only. A tempo-synced 16-step sequencer sets the
 // transpose per step: each bar starts at the middle (0 semitones) and
@@ -27,6 +27,19 @@
 namespace
 {
 constexpr int   kNumSteps      = 16;
+
+// v2: sticky snap for step drags. Musical intervals catch the drag:
+// 0 (unison), +/-5 (fourth), +/-7 (fifth), +/-12 (octave). A raw
+// value within 0.75 semitones of a target sticks to it; anything
+// else rounds to the nearest whole semitone as before.
+inline float snapSemitones (float v)
+{
+    static constexpr float targets[] = { -12.0f, -7.0f, -5.0f, 0.0f, 5.0f, 7.0f, 12.0f };
+    for (float t : targets)
+        if (std::fabs (v - t) <= 0.75f)
+            return t;
+    return std::round (v);
+}
 constexpr float kWindowSamples = 2048.0f; // granular window
 constexpr float kBufferSeconds = 0.25f;   // delay buffer length
 constexpr float kTwoPi         = 6.283185307179586f;
@@ -44,11 +57,13 @@ public:
         seqOn  = apvts.getRawParameterValue ("seqon");
         stepValue = apvts.getRawParameterValue ("stepvalue");
         stepCount = apvts.getRawParameterValue ("stepcount");
+        tapeTime = apvts.getRawParameterValue ("tapetime");
         for (int i = 0; i < kNumSteps; ++i)
         {
             steps[i]     = apvts.getRawParameterValue ("step" + juce::String (i));
             glideOn[i]   = apvts.getRawParameterValue ("glideon" + juce::String (i));
             glideTime[i] = apvts.getRawParameterValue ("glidetime" + juce::String (i));
+            tapeStop[i]  = apvts.getRawParameterValue ("tapestop" + juce::String (i));
         }
     }
 
@@ -75,6 +90,17 @@ public:
     {
         return stepCount != nullptr ? (int) std::round (stepCount->load()) : 1;
     }
+    // v2 tape stop: step i halts the tape when on; the knob time is
+    // how long the halt takes.
+    bool  getTapeStop (int i) const
+    {
+        return i >= 0 && i < kNumSteps && tapeStop[i] != nullptr && tapeStop[i]->load() > 0.5f;
+    }
+    float getTapeTimeMs() const
+    {
+        return tapeTime != nullptr ? tapeTime->load() : 300.0f;
+    }
+
     // Transpose of step i in semitones, snapped to a whole semitone.
     float getStepSemitones (int i) const
     {
@@ -103,6 +129,8 @@ public:
         writePos = 0;
         phaseA = 0.0f;
         curSt = 0.0f;
+        tapeSpeed = 1.0f;
+        tapeRamping = false;
         lastStep = -1;
         gliding = false;
         glidePos = 0;
@@ -158,6 +186,13 @@ public:
                 curSt = targetSt;
                 gliding = false;
             }
+            // v2 tape stop: a step with tape stop ramps the tape speed
+            // to a halt over the knob time; a plain step ramps it back
+            // up fast, so the tape restarts at the next step.
+            if (getTapeStop (step))
+                startTapeRamp (0.0f, getTapeTimeMs());
+            else if (tapeSpeed < 1.0f || tapeRamping)
+                startTapeRamp (1.0f, 30.0f);
             lastStep = step;
         }
         else if (! seqOnNow)
@@ -165,6 +200,8 @@ public:
             // SEQ off: dry, and the pitch resets so re-enabling starts clean.
             curSt = 0.0f;
             gliding = false;
+            tapeSpeed = 1.0f;
+            tapeRamping = false;
         }
 
         float* outL = buffer.getWritePointer (0);
@@ -180,7 +217,18 @@ public:
                 if (t >= 1.0f)
                     gliding = false;
             }
-            const float ratio = seqOnNow ? std::pow (2.0f, curSt / 12.0f) : 1.0f;
+            // v2 tape stop: the speed ramp runs per sample. The pitch
+            // ratio is the step transpose times the tape speed, so the
+            // pitch falls as the tape halts (and rises as it restarts).
+            if (tapeRamping)
+            {
+                ++tapeRampPos;
+                const float t = juce::jmin (1.0f, (float) tapeRampPos / (float) tapeRampTotal);
+                tapeSpeed = tapeRampStart + (tapeRampTarget - tapeRampStart) * t;
+                if (t >= 1.0f)
+                    tapeRamping = false;
+            }
+            const float ratio = seqOnNow ? std::pow (2.0f, curSt / 12.0f) * tapeSpeed : 1.0f;
 
             const float dryL = outL[i];
             const float dryR = outR != nullptr ? outR[i] : dryL;
@@ -212,6 +260,17 @@ public:
             }
             // ratio == 1.0: dry already in place, bit-exact.
 
+            // v2 tape stop: the output fades with the tape speed, so a
+            // halted tape goes silent instead of sustaining a grain.
+            // tapeSpeed is exactly 1.0 when SEQ is off, so the dry
+            // bypass stays bit-exact.
+            if (seqOnNow)
+            {
+                outL[i] *= tapeSpeed;
+                if (outR != nullptr)
+                    outR[i] *= tapeSpeed;
+            }
+
             if (++writePos >= bufferSize)
                 writePos = 0;
         }
@@ -220,7 +279,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Shift v1"; }
+    const juce::String getName() const override { return "Shift v2"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
@@ -258,8 +317,15 @@ private:
         layout.add (std::make_unique<juce::AudioParameterChoice> (
             juce::ParameterID { "stepcount", 1 }, "Steps",
             juce::StringArray { "8", "16" }, 1));
+        // v2 tape stop: one on/off per step, one time knob (50-1500 ms).
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "tapetime", 1 }, "Tape Time",
+            juce::NormalisableRange<float> (50.0f, 1500.0f, 1.0f), 300.0f));
         for (int i = 0; i < kNumSteps; ++i)
         {
+            layout.add (std::make_unique<juce::AudioParameterBool> (
+                juce::ParameterID { "tapestop" + juce::String (i), 1 },
+                "Tape Stop " + juce::String (i + 1), false));
             // -12..+12 semitones, stepped by 1 (sticky to whole semitones).
             layout.add (std::make_unique<juce::AudioParameterFloat> (
                 juce::ParameterID { "step" + juce::String (i), 1 },
@@ -338,12 +404,25 @@ private:
         return line[(size_t) i0] * (1.0f - frac) + line[(size_t) i1] * frac;
     }
 
+    // Linear ramp of the tape speed from its current value to the
+    // target over ms milliseconds (30 ms = a fast restart).
+    void startTapeRamp (float target, float ms)
+    {
+        tapeRampStart = tapeSpeed;
+        tapeRampTarget = target;
+        tapeRampTotal = juce::jmax (1, (int) std::round (ms * sr / 1000.0f));
+        tapeRampPos = 0;
+        tapeRamping = true;
+    }
+
     std::atomic<float>* seqOn = nullptr;
     std::atomic<float>* stepValue = nullptr;
     std::atomic<float>* stepCount = nullptr;
+    std::atomic<float>* tapeTime = nullptr;
     std::array<std::atomic<float>*, kNumSteps> steps {};
     std::array<std::atomic<float>*, kNumSteps> glideOn {};
     std::array<std::atomic<float>*, kNumSteps> glideTime {};
+    std::array<std::atomic<float>*, kNumSteps> tapeStop {};
     std::atomic<int> currentStep { 0 };
     double lastBpm = 120.0;
     double fallbackBeats = 0.0;
@@ -356,6 +435,13 @@ private:
 
     float curSt = 0.0f;  // current transpose in semitones (glide moves this)
     int lastStep = -1;
+    // v2 tape stop: 1.0 = full speed, 0.0 = halted.
+    float tapeSpeed = 1.0f;
+    float tapeRampStart = 1.0f;
+    float tapeRampTarget = 1.0f;
+    int tapeRampPos = 0;
+    int tapeRampTotal = 1;
+    bool tapeRamping = false;
     bool gliding = false;
     float glideStartSt = 0.0f;
     float glideTargetSt = 0.0f;
@@ -452,12 +538,23 @@ public:
     }
 
     std::function<void()> onToggle;
+    // v2: a drag also enables glide for the step. Turning the knob
+    // only changed the time before, so glide stayed off and the knob
+    // did nothing audible. Click still toggles (to turn it off).
+    std::function<void()> onDrag;
 
     void mouseDown (const juce::MouseEvent& e) override
     {
         downPos = e.getPosition();
         downTime = juce::Time::getMillisecondCounter();
         Slider::mouseDown (e);
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        Slider::mouseDrag (e);
+        if (onDrag)
+            onDrag();
     }
 
     void mouseUp (const juce::MouseEvent& e) override
@@ -496,6 +593,21 @@ public:
 
         g.fillAll (juce::Colour (0xff161616));
 
+        // v2: every column reads as a cell — alternating backgrounds
+        // plus a divider at each boundary — so the step under the
+        // mouse is always visible, even at 0 (no bar).
+        for (int i = 0; i < numSteps; ++i)
+        {
+            const float x0 = (float) i * colW;
+            if (i % 2 == 0)
+            {
+                g.setColour (juce::Colour (0xff1e1e1e));
+                g.fillRect (x0, 0.0f, colW, (float) h);
+            }
+            g.setColour (juce::Colour (0xff2c2c2c));
+            g.fillRect (x0, 0.0f, 1.0f, (float) h);
+        }
+
         // Centre line (0 semitones).
         g.setColour (juce::Colour (0xff555555));
         g.fillRect (0.0f, cy - 1.0f, (float) w, 2.0f);
@@ -507,6 +619,14 @@ public:
             const float bw = colW - 4.0f;
             const float barH = std::fabs (st) / 12.0f * (float) h * 0.5f;
             const float top = st >= 0.0f ? cy - barH : cy;
+
+            // v2: a 0 step draws no bar, so mark it with a dot on
+            // the centre line instead of leaving the cell blank.
+            if (st == 0.0f)
+            {
+                g.setColour (juce::Colour (ShiftLookAndFeel::kAccent));
+                g.fillEllipse (x + bw * 0.5f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
+            }
 
             // Filled part (accent).
             g.setColour (juce::Colour (ShiftLookAndFeel::kAccent));
@@ -533,24 +653,61 @@ public:
                 g.fillRect (x, 0.0f, bw, (float) h);
             }
         }
+
+        // v2: the column under the mouse lights up, so the step being
+        // clicked is visible before the click lands.
+        if (hoverColumn >= 0 && hoverColumn < numSteps)
+        {
+            g.setColour (juce::Colour (0x22ffffff));
+            g.fillRect ((float) hoverColumn * colW, 0.0f, colW, (float) h);
+            g.setColour (juce::Colour (0xff666666));
+            g.drawRect ((float) hoverColumn * colW, 0.0f, colW, (float) h, 1.0f);
+        }
     }
 
-    void mouseDown (const juce::MouseEvent& e) override { setStepFromMouse (e); }
-    void mouseDrag (const juce::MouseEvent& e) override { setStepFromMouse (e); }
+    // Test hook: set the hover column directly (the unit test proves
+    // the highlight paints without faking mouse events).
+    void setHoverColumn (int c) { hoverColumn = c; repaint(); }
+    int getHoverColumn() const { return hoverColumn; }
+
+    void mouseDown (const juce::MouseEvent& e) override { updateHover (e); setStepFromMouse (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { updateHover (e); setStepFromMouse (e); }
+    void mouseMove (const juce::MouseEvent& e) override { updateHover (e); }
+    void mouseExit (const juce::MouseEvent&) override
+    {
+        if (hoverColumn != -1)
+        {
+            hoverColumn = -1;
+            repaint();
+        }
+    }
 
 private:
+    void updateHover (const juce::MouseEvent& e)
+    {
+        const int numSteps = processor.getStepCount();
+        const int c = juce::jlimit (0, numSteps - 1, (int) (e.x / (getWidth() / (float) numSteps)));
+        if (c != hoverColumn)
+        {
+            hoverColumn = c;
+            repaint();
+        }
+    }
+
     void setStepFromMouse (const juce::MouseEvent& e)
     {
         const int numSteps = processor.getStepCount();
         const int i = juce::jlimit (0, numSteps - 1, (int) (e.x / (getWidth() / (float) numSteps)));
-        // Top of the grid is +12, bottom is -12, middle is 0; round to a whole semitone.
-        const float v = juce::jlimit (-12.0f, 12.0f,
-            std::round ((0.5f - (float) e.y / (float) juce::jmax (1, getHeight())) * 24.0f));
+        // Top of the grid is +12, bottom is -12, middle is 0; v2 snap
+        // pulls the drag to 0, +/-5, +/-7, +/-12 when it comes close.
+        const float raw = (0.5f - (float) e.y / (float) juce::jmax (1, getHeight())) * 24.0f;
+        const float v = juce::jlimit (-12.0f, 12.0f, snapSemitones (raw));
         if (auto* param = processor.apvts.getParameter ("step" + juce::String (i)))
             param->setValueNotifyingHost ((v + 12.0f) / 24.0f);
         repaint();
     }
 
+    int hoverColumn = -1;
     ShiftProcessor& processor;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PitchGrid)
 };
@@ -571,6 +728,37 @@ public:
 
         addAndMakeVisible (grid);
 
+        // v2 tape stop: a bar of 16 buttons under the grid, one per
+        // step, lit when that step halts the tape. The time knob sets
+        // how long the halt takes.
+        tapeLabel.setText ("TAPE", juce::dontSendNotification);
+        tapeLabel.setFont (juce::Font (13.0f, juce::Font::bold));
+        tapeLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
+        tapeLabel.setJustificationType (juce::Justification::left);
+        addAndMakeVisible (tapeLabel);
+
+        for (int i = 0; i < 16; ++i)
+        {
+            tapeButtons[i].setClickingTogglesState (true);
+            tapeButtons[i].setLookAndFeel (&lookAndFeel);
+            addAndMakeVisible (tapeButtons[i]);
+            tapeAttachments[i] =
+                std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
+                    processor.apvts, "tapestop" + juce::String (i), tapeButtons[i]);
+        }
+
+        tapeKnob.setSliderStyle (juce::Slider::RotaryVerticalDrag);
+        tapeKnob.setRange (50.0, 1500.0, 1.0);
+        tapeKnob.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        tapeKnob.setRotaryParameters (-2.356f, 2.356f, true);
+        tapeKnob.setTextValueSuffix (" ms");
+        tapeKnob.setPopupDisplayEnabled (true, true, this);
+        tapeKnob.setLookAndFeel (&lookAndFeel);
+        addAndMakeVisible (tapeKnob);
+        tapeTimeAttachment =
+            std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                processor.apvts, "tapetime", tapeKnob);
+
         glideLabel.setText ("GLIDE", juce::dontSendNotification);
         glideLabel.setFont (juce::Font (13.0f, juce::Font::bold));
         glideLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
@@ -586,6 +774,13 @@ public:
             {
                 if (auto* param = processor.apvts.getParameter ("glideon" + juce::String (i)))
                     param->setValueNotifyingHost (processor.getGlideOn (i) ? 0.0f : 1.0f);
+            };
+            // v2: turning the knob turns glide on for its step.
+            glideKnobs[i].onDrag = [this, i]
+            {
+                if (! processor.getGlideOn (i))
+                    if (auto* param = processor.apvts.getParameter ("glideon" + juce::String (i)))
+                        param->setValueNotifyingHost (1.0f);
             };
             addAndMakeVisible (glideKnobs[i]);
             glideTimeAttachments[i] =
@@ -643,12 +838,13 @@ public:
         startTimer (30);
 
         // LAST: setSize fires resized() at once.
-        setSize (420, 420);
+        setSize (420, 452);
     }
 
     ~ShiftEditor() override
     {
         stopTimer();
+        tapeKnob.setLookAndFeel (nullptr);
         for (auto& k : glideKnobs)
             k.setLookAndFeel (nullptr);
         seqButton.setLookAndFeel (nullptr);
@@ -668,17 +864,22 @@ public:
     {
         nameLabel.setBounds (0, 16, getWidth(), 34);
         grid.setBounds (20, 58, getWidth() - 40, 220);
-        glideLabel.setBounds (20, 284, 60, 14);
+        // v2 tape band, joined to the bottom of the grid.
         const float colW = (float) (getWidth() - 40) / 16.0f;
         for (int i = 0; i < 16; ++i)
-            glideKnobs[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 302, 22, 34);
-        seqButton.setBounds (20, 352, 64, 36);
-        rateLabel.setBounds (88, 352, 44, 36);
+            tapeButtons[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 282, 22, 18);
+        tapeLabel.setBounds (20, 308, 44, 16);
+        tapeKnob.setBounds (68, 302, 22, 34);
+        glideLabel.setBounds (20, 342, 60, 14);
+        for (int i = 0; i < 16; ++i)
+            glideKnobs[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 358, 22, 34);
+        seqButton.setBounds (20, 404, 64, 36);
+        rateLabel.setBounds (88, 404, 44, 36);
         for (int i = 0; i < 4; ++i)
-            rateButtons[i].setBounds (136 + i * 42, 352, 40, 36);
-        stepsLabel.setBounds (306, 352, 48, 36);
+            rateButtons[i].setBounds (136 + i * 42, 404, 40, 36);
+        stepsLabel.setBounds (306, 404, 48, 36);
         for (int i = 0; i < 2; ++i)
-            stepsButtons[i].setBounds (356 + i * 30, 352, 28, 36);
+            stepsButtons[i].setBounds (356 + i * 30, 404, 28, 36);
     }
 
 private:
@@ -707,8 +908,12 @@ private:
 
     ShiftProcessor& processor;
     ShiftLookAndFeel lookAndFeel; // declared first: destroyed last
-    juce::Label nameLabel, glideLabel, rateLabel, stepsLabel;
+    juce::Label nameLabel, glideLabel, rateLabel, stepsLabel, tapeLabel;
     PitchGrid grid;
+    std::array<juce::TextButton, 16> tapeButtons;
+    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>, 16> tapeAttachments;
+    juce::Slider tapeKnob;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tapeTimeAttachment;
     std::array<GlideKnob, 16> glideKnobs;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>, 16> glideTimeAttachments;
     juce::TextButton seqButton;
