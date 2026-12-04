@@ -15,4 +15,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Shift-windows-latest
-          path: build/Shift_artefacts/Release/VST3/Shift v1.vst3
+          path: build/Shift_artefacts/Release/VST3/Shift v2.vst3
