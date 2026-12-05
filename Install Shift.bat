@@ -1,9 +1,9 @@
 @echo off
-REM Install Shift.bat — installs "Shift v2.vst3" into the system VST3 folder.
-REM Run from the unzipped shift-v2.zip folder. Requests admin if needed.
+REM Install Shift.bat — installs "Shift v3.vst3" into the system VST3 folder.
+REM Run from the unzipped shift-v3.zip folder. Requests admin if needed.
 
 set "DEST=C:\Program Files\Common Files\VST3"
-set "SRC=%~dp0Shift v2.vst3"
+set "SRC=%~dp0Shift v3.vst3"
 
 REM --- Ask for admin if we do not have it ---
 net session >nul 2>&1
@@ -14,8 +14,8 @@ if %errorlevel% neq 0 (
 )
 
 if not exist "%SRC%" (
-    echo ERROR: "Shift v2.vst3" was not found next to this file.
-    echo Unzip shift-v2.zip first, then run this file from that folder.
+    echo ERROR: "Shift v3.vst3" was not found next to this file.
+    echo Unzip shift-v3.zip first, then run this file from that folder.
     pause
     exit /b 1
 )
@@ -37,8 +37,8 @@ for /d %%D in ("%DEST%\Shift v*.vst3") do (
 )
 
 REM --- Copy the new version ---
-echo Installing "Shift v2.vst3" to %DEST% ...
-xcopy /E /I /Y "%SRC%" "%DEST%\Shift v2.vst3" >nul
+echo Installing "Shift v3.vst3" to %DEST% ...
+xcopy /E /I /Y "%SRC%" "%DEST%\Shift v3.vst3" >nul
 if %errorlevel% neq 0 (
     echo ERROR: copy failed. Studio One may still hold the old file.
     echo Close Studio One and run this file again.

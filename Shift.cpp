@@ -1,4 +1,4 @@
-// Shift v2 — pitch-step sequencer VST3 effect by j5002.
+// Shift v3 — pitch-step sequencer VST3 effect by j5002.
 //
 // No knob. Pitch only. A tempo-synced 16-step sequencer sets the
 // transpose per step: each bar starts at the middle (0 semitones) and
@@ -6,6 +6,9 @@
 // Under each step sits a glide knob: click turns glide on/off for that
 // step, turn sets the time the pitch takes to glide to the step's
 // interval. SEQ off = no pitch change (dry).
+// v3: STEPS 8 shows 8 glide knobs and 8 tape-stop buttons (v2 kept 16).
+// v3: tape stop has two times — Stop Time (halt) and Start Time
+// (restart), each 50-1500 ms, default 300 ms.
 //
 // DSP: dual read-head granular pitch shifter. Two Hann-windowed heads
 // sit half a window apart, both anchored to the write head, so the
@@ -58,6 +61,7 @@ public:
         stepValue = apvts.getRawParameterValue ("stepvalue");
         stepCount = apvts.getRawParameterValue ("stepcount");
         tapeTime = apvts.getRawParameterValue ("tapetime");
+        tapeStart = apvts.getRawParameterValue ("tapestart");
         for (int i = 0; i < kNumSteps; ++i)
         {
             steps[i]     = apvts.getRawParameterValue ("step" + juce::String (i));
@@ -99,6 +103,12 @@ public:
     float getTapeTimeMs() const
     {
         return tapeTime != nullptr ? tapeTime->load() : 300.0f;
+    }
+    // v3: Start Time — how long the tape takes to reach full speed
+    // when it restarts after a stop. Same range/default as Stop Time.
+    float getTapeStartMs() const
+    {
+        return tapeStart != nullptr ? tapeStart->load() : 300.0f;
     }
 
     // Transpose of step i in semitones, snapped to a whole semitone.
@@ -186,13 +196,14 @@ public:
                 curSt = targetSt;
                 gliding = false;
             }
-            // v2 tape stop: a step with tape stop ramps the tape speed
-            // to a halt over the knob time; a plain step ramps it back
-            // up fast, so the tape restarts at the next step.
+            // v3 tape stop: a step with tape stop ramps the tape speed
+            // to a halt over the Stop Time; a plain step ramps it back
+            // up over the Start Time, so the tape restarts at the
+            // next step.
             if (getTapeStop (step))
                 startTapeRamp (0.0f, getTapeTimeMs());
             else if (tapeSpeed < 1.0f || tapeRamping)
-                startTapeRamp (1.0f, 30.0f);
+                startTapeRamp (1.0f, getTapeStartMs());
             lastStep = step;
         }
         else if (! seqOnNow)
@@ -279,7 +290,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Shift v2"; }
+    const juce::String getName() const override { return "Shift v3"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
@@ -318,8 +329,12 @@ private:
             juce::ParameterID { "stepcount", 1 }, "Steps",
             juce::StringArray { "8", "16" }, 1));
         // v2 tape stop: one on/off per step, one time knob (50-1500 ms).
+        // v3 adds a Start Time knob: same range, same default 300 ms.
         layout.add (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { "tapetime", 1 }, "Tape Time",
+            juce::NormalisableRange<float> (50.0f, 1500.0f, 1.0f), 300.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "tapestart", 1 }, "Tape Start",
             juce::NormalisableRange<float> (50.0f, 1500.0f, 1.0f), 300.0f));
         for (int i = 0; i < kNumSteps; ++i)
         {
@@ -405,7 +420,7 @@ private:
     }
 
     // Linear ramp of the tape speed from its current value to the
-    // target over ms milliseconds (30 ms = a fast restart).
+    // target over ms milliseconds.
     void startTapeRamp (float target, float ms)
     {
         tapeRampStart = tapeSpeed;
@@ -419,6 +434,7 @@ private:
     std::atomic<float>* stepValue = nullptr;
     std::atomic<float>* stepCount = nullptr;
     std::atomic<float>* tapeTime = nullptr;
+    std::atomic<float>* tapeStart = nullptr;
     std::array<std::atomic<float>*, kNumSteps> steps {};
     std::array<std::atomic<float>*, kNumSteps> glideOn {};
     std::array<std::atomic<float>*, kNumSteps> glideTime {};
@@ -754,10 +770,38 @@ public:
         tapeKnob.setTextValueSuffix (" ms");
         tapeKnob.setPopupDisplayEnabled (true, true, this);
         tapeKnob.setLookAndFeel (&lookAndFeel);
+        tapeKnob.setName ("TapeStop");
         addAndMakeVisible (tapeKnob);
         tapeTimeAttachment =
             std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
                 processor.apvts, "tapetime", tapeKnob);
+
+        // v3: Start Time knob — how long the tape takes to reach full
+        // speed when it restarts. Same range as Stop Time.
+        stopLabel.setText ("STOP", juce::dontSendNotification);
+        stopLabel.setFont (juce::Font (10.0f, juce::Font::bold));
+        stopLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
+        stopLabel.setJustificationType (juce::Justification::left);
+        addAndMakeVisible (stopLabel);
+
+        startLabel.setText ("START", juce::dontSendNotification);
+        startLabel.setFont (juce::Font (10.0f, juce::Font::bold));
+        startLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
+        startLabel.setJustificationType (juce::Justification::left);
+        addAndMakeVisible (startLabel);
+
+        startKnob.setSliderStyle (juce::Slider::RotaryVerticalDrag);
+        startKnob.setRange (50.0, 1500.0, 1.0);
+        startKnob.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        startKnob.setRotaryParameters (-2.356f, 2.356f, true);
+        startKnob.setTextValueSuffix (" ms");
+        startKnob.setPopupDisplayEnabled (true, true, this);
+        startKnob.setLookAndFeel (&lookAndFeel);
+        startKnob.setName ("TapeStart");
+        addAndMakeVisible (startKnob);
+        startTimeAttachment =
+            std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                processor.apvts, "tapestart", startKnob);
 
         glideLabel.setText ("GLIDE", juce::dontSendNotification);
         glideLabel.setFont (juce::Font (13.0f, juce::Font::bold));
@@ -845,6 +889,7 @@ public:
     {
         stopTimer();
         tapeKnob.setLookAndFeel (nullptr);
+        startKnob.setLookAndFeel (nullptr);
         for (auto& k : glideKnobs)
             k.setLookAndFeel (nullptr);
         seqButton.setLookAndFeel (nullptr);
@@ -860,19 +905,37 @@ public:
         g.fillAll (juce::Colour (0xff161616));
     }
 
+    // Test hook: run one timer tick now (the unit test proves the
+    // STEPS relayout without waiting on the message loop).
+    void runTimerTickForTest() { timerCallback(); }
+
     void resized() override
     {
         nameLabel.setBounds (0, 16, getWidth(), 34);
         grid.setBounds (20, 58, getWidth() - 40, 220);
-        // v2 tape band, joined to the bottom of the grid.
-        const float colW = (float) (getWidth() - 40) / 16.0f;
+        // v3 tape band, joined to the bottom of the grid. The band
+        // follows the step count: 8 steps means 8 tape buttons and
+        // 8 glide knobs, spaced across the same width. v2 laid out
+        // 16 always, so the count stayed at 16 when STEPS went to 8.
+        const int numSteps = processor.getStepCount();
+        const float colW = (float) (getWidth() - 40) / (float) numSteps;
         for (int i = 0; i < 16; ++i)
-            tapeButtons[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 282, 22, 18);
+        {
+            const bool active = i < numSteps;
+            tapeButtons[i].setVisible (active);
+            glideKnobs[i].setVisible (active);
+            if (active)
+            {
+                tapeButtons[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 282, 22, 18);
+                glideKnobs[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 358, 22, 34);
+            }
+        }
         tapeLabel.setBounds (20, 308, 44, 16);
-        tapeKnob.setBounds (68, 302, 22, 34);
+        stopLabel.setBounds (66, 313, 32, 12);
+        tapeKnob.setBounds (100, 302, 22, 34);
+        startLabel.setBounds (128, 313, 38, 12);
+        startKnob.setBounds (170, 302, 22, 34);
         glideLabel.setBounds (20, 342, 60, 14);
-        for (int i = 0; i < 16; ++i)
-            glideKnobs[i].setBounds (20 + (int) std::round ((float) i * colW) + 1, 358, 22, 34);
         seqButton.setBounds (20, 404, 64, 36);
         rateLabel.setBounds (88, 404, 44, 36);
         for (int i = 0; i < 4; ++i)
@@ -886,6 +949,15 @@ private:
     void timerCallback() override
     {
         grid.repaint();
+        // v3: STEPS changes the column count, so relay out the tape
+        // band and the glide knobs when it moves. resized() only
+        // fires on a window resize, which is why v2 kept 16.
+        const int stepsNow = processor.getStepCount();
+        if (stepsNow != lastStepCount)
+        {
+            lastStepCount = stepsNow;
+            resized();
+        }
         // RATE / STEPS segmented controls follow their parameters.
         const int rateIdx = processor.getStepValueIndex();
         for (int i = 0; i < 4; ++i)
@@ -908,12 +980,15 @@ private:
 
     ShiftProcessor& processor;
     ShiftLookAndFeel lookAndFeel; // declared first: destroyed last
-    juce::Label nameLabel, glideLabel, rateLabel, stepsLabel, tapeLabel;
+    juce::Label nameLabel, glideLabel, rateLabel, stepsLabel, tapeLabel, stopLabel, startLabel;
     PitchGrid grid;
     std::array<juce::TextButton, 16> tapeButtons;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>, 16> tapeAttachments;
     juce::Slider tapeKnob;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tapeTimeAttachment;
+    juce::Slider startKnob;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> startTimeAttachment;
+    int lastStepCount = -1; // v3: relay out when STEPS changes
     std::array<GlideKnob, 16> glideKnobs;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>, 16> glideTimeAttachments;
     juce::TextButton seqButton;
